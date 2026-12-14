@@ -275,7 +275,7 @@ function addBtn(x,y,w,h,label,fn,opts){buttons.push({x,y,w,h,label,fn,opts:opts|
 cv.addEventListener('mousemove',e=>{
   const r=cv.getBoundingClientRect();
   const mx=(e.clientX-r.left)*W/r.width,my=(e.clientY-r.top)*H/r.height;
-  S.hover=tileFromMouse(mx,my);S.mx=mx;S.my=my;
+  S.hover=tileFromMouse(mx,my);S.mx=mx;S.my=my;S.kb=false;
 });
 cv.addEventListener('click',e=>{
   const r=cv.getBoundingClientRect();
@@ -291,7 +291,10 @@ function clickTile(x,y){
   if(!u||u.ap<=0)return;
   if(S.mode==='skill'){
     if(u.type==='ranger'&&clicked&&clicked.side==='enemy'&&dist(u,clicked)<=5&&skillReady(u)){doSkill(u,x,y);return;}
-    if(u.type==='engineer'&&dist(u,S.core)<=3&&skillReady(u)){doSkill(u,x,y);return;}
+    if(u.type==='engineer'&&dist(u,S.core)<=3&&skillReady(u)){
+      if(S.core.hp>=S.core.max){const c=tileCenter(S.core.x,S.core.y);
+        floater(c.x,c.y-52,'CORE FULL','#7CFC9A');S.mode='move';return;}
+      doSkill(u,x,y);return;}
     S.mode='move';return;
   }
   if(S.mode==='mine'){
@@ -312,7 +315,7 @@ document.addEventListener('keydown',e=>{
   else if(k==='Escape')S.mode='move';
   else if(k==='1'&&S.sel&&skillReady(S.sel))activateSkill();
   else if(k==='2'&&S.sel&&S.sel.type==='engineer'&&skillReady(S.sel))S.mode='mine';
-  else if(k.startsWith('Arrow')){e.preventDefault();
+  else if(k.startsWith('Arrow')){e.preventDefault();S.kb=true;
     if(k==='ArrowLeft')S.cursor.x=clamp(S.cursor.x-1,0,COLS-1);
     if(k==='ArrowRight')S.cursor.x=clamp(S.cursor.x+1,0,COLS-1);
     if(k==='ArrowUp')S.cursor.y=clamp(S.cursor.y-1,0,ROWS-1);
@@ -389,6 +392,13 @@ function drawBoard(now){
   const u=S.sel;
   if(S.phase==='player'&&u&&!u.dead&&u.ap>0&&!S.over){
     if(S.mode==='move'){
+      // faint red wash over the whole attack range; targetable hunters get the strong tile below
+      for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+        if(Math.abs(x-u.x)+Math.abs(y-u.y)<=u.range&&!(x===u.x&&y===u.y)){
+          ctx.fillStyle='rgba(255,50,60,.10)';
+          ctx.fillRect(BX+x*TW+2,BY+y*TH+2,TW-4,TH-4);
+        }
+      }
       reachable(u).forEach(n=>{
         ctx.fillStyle='rgba(60,140,255,.30)';ctx.fillRect(BX+n.x*TW+2,BY+n.y*TH+2,TW-4,TH-4);
         ctx.strokeStyle='rgba(120,200,255,.75)';ctx.lineWidth=1.5;
@@ -409,6 +419,14 @@ function drawBoard(now){
         ctx.fillStyle='rgba(255,50,60,.32)';ctx.fillRect(BX+e.x*TW+2,BY+e.y*TH+2,TW-4,TH-4);
         ctx.strokeStyle='#ff4655';ctx.lineWidth=2.5;ctx.strokeRect(BX+e.x*TW+2,BY+e.y*TH+2,TW-4,TH-4);
       });
+    }else if(S.mode==='skill'&&u.type==='engineer'){
+      // repair targeting: pulse ring on the core so the objective reads as the target
+      const cc2=tileCenter(S.core.x,S.core.y);
+      ctx.strokeStyle='#7CFC9A';ctx.lineWidth=3;
+      ctx.beginPath();ctx.ellipse(cc2.x,cc2.y+30,44+4*Math.sin(now/220),14,0,0,6.29);ctx.stroke();
+      ctx.fillStyle='rgba(8,30,16,.88)';rr(cc2.x-52,cc2.y+44,104,20,5);ctx.fill();
+      ctx.strokeStyle='rgba(124,252,154,.8)';ctx.lineWidth=1.2;rr(cc2.x-52,cc2.y+44,104,20,5);ctx.stroke();
+      text('✚ REPAIR +14 HP',cc2.x,cc2.y+54,11,'#7CFC9A','center','800');
     }else if(S.mode==='mine'){
       [[1,0],[-1,0],[0,1],[0,-1]].forEach(([dx,dy])=>{
         const x=u.x+dx,y=u.y+dy;if(blocked(x,y,u))return;
@@ -422,6 +440,14 @@ function drawBoard(now){
   for(let x=0;x<=COLS;x++){ctx.moveTo(BX+x*TW,BY);ctx.lineTo(BX+x*TW,BY+ROWS*TH);}
   for(let y=0;y<=ROWS;y++){ctx.moveTo(BX,BY+y*TH);ctx.lineTo(BX+COLS*TW,BY+y*TH);}
   ctx.stroke();
+  // keyboard cursor (only after arrow keys are used, so mouse play stays clean)
+  if(S.kb&&S.phase==='player'&&!S.over){
+    const px=BX+S.cursor.x*TW,py=BY+S.cursor.y*TH,L=16;
+    ctx.strokeStyle='#ffffff';ctx.lineWidth=3;ctx.beginPath();
+    [[px+3,py+3,1,1],[px+TW-3,py+3,-1,1],[px+3,py+TH-3,1,-1],[px+TW-3,py+TH-3,-1,-1]]
+      .forEach(([cx,cy,sx,sy])=>{ctx.moveTo(cx+sx*L,cy);ctx.lineTo(cx,cy);ctx.lineTo(cx,cy+sy*L);});
+    ctx.stroke();
+  }
   // mines
   S.mines.forEach(m=>{const c=tileCenter(m.x,m.y);
     ctx.fillStyle='#ffb347';ctx.beginPath();ctx.arc(c.x,c.y+12,7,0,6.29);ctx.fill();
@@ -511,7 +537,7 @@ function drawTopBar(now){
   text(S.phase==='enemy'?'HUNTERS MOVING':S.over?'BATTLE OVER':'YOUR MOVE',300,62,13,
        S.phase==='enemy'?'#ff8c6a':'#7CFC9A','left','800');
   // turn order chips
-  text('TURN ORDER',470,26,11,'#9fb4ff','left','800');
+  text('TURN ORDER',441,21,10,'#9fb4ff','left','800');
   const order=S.units.filter(u=>!u.dead).slice()
     .sort((a,b)=>(a.side===b.side?b.move-a.move:a.side==='player'?-1:1));
   order.slice(0,12).forEach((u,i)=>{
@@ -538,7 +564,10 @@ function drawPanel(now){
   ctx.strokeStyle='rgba(255,255,255,.14)';ctx.beginPath();ctx.moveTo(PX+16,y);ctx.lineTo(PX+PW-16,y);ctx.stroke();y+=18;
   const u=S.sel;
   if(u&&!u.dead){
-    drawSprite(u.type,PX+52,y+34,84,false);
+    // portrait fitted inside its column so wide sprites never spill onto the board
+    const pim=IMG[u.type];
+    const ph=pim.complete&&pim.naturalWidth?Math.min(84,92*pim.naturalHeight/pim.naturalWidth):84;
+    drawSprite(u.type,PX+56,y+40,ph,false);
     text(u.name,PX+104,y+8,21,'#8ff4ff','left','900');
     text(u.role,PX+104,y+30,13,'#b9c6ff','left','600');
     text('HP '+u.hp+'/'+u.max+'   DMG '+u.dmg+'   RNG '+u.range+'   MOVE '+u.move,
@@ -554,12 +583,13 @@ function drawPanel(now){
       active:S.mode==='skill',color:'#27e6ff'});
     y+=52;
     if(u.type==='engineer'){
-      drawBtn(PX+16,y,PW-32,42,'✸ PULSE MINE — plant 14 dmg  [2]',
+      drawBtn(PX+16,y,PW-32,42,'✸ PULSE MINE — plant 14 dmg'+(u.cd>0?'  (CD '+u.cd+')':'  [2]'),
         ()=>{if(skillReady(u))S.mode='mine';},
         {disabled:!skillReady(u)||S.phase!=='player',active:S.mode==='mine',color:'#ffb347'});
       y+=52;
     }
-    text(S.mode==='skill'?(u.type==='ranger'?'Click a hunter in range 5.':'Click the Signal Core area.'):
+    text(S.mode==='skill'?(u.type==='ranger'?'Click a hunter in range 5.':
+         dist(u,S.core)<=3?'Click the Signal Core to repair +14 HP.':'Move Engineer within 3 tiles of the core.'):
          S.mode==='mine'?'Click an adjacent tile to plant the mine.':
          'Blue = move · Red = attack · click hunter to fire.',
          PX+18,y+4,12.5,'#9fb4ff','left','600');
@@ -612,7 +642,8 @@ function drawOver(now){
   const cx=W/2,won=S.over==='won';
   text(won?'SIGNAL HELD':'SIGNAL LOST',cx,210,76,won?'#7CFC9A':'#ff5d5d','center','900');
   drawSprite('core',cx,360,190,false);
-  text(won?'The core survived '+S.turn+' turns. The signal fires at dawn.':
+  text(won?(S.kills>=9&&S.turn<8?'Every hunter destroyed. The signal fires at dawn.':
+            'The core survived 8 turns. The signal fires at dawn.'):
            'The ember desert goes dark. The hunters win this night.',
        cx,492,20,'#fff','center','700');
   text('Hunters destroyed '+S.kills+'/9 · Core HP '+Math.max(0,S.core.hp)+'/'+S.core.max+
