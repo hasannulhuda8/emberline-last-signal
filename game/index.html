@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>EMBERLINE: LAST SIGNAL — turn-based tactics defence</title>
+<style>
+  html,body{margin:0;padding:0;background:#070512;height:100%;overflow:hidden}
+  #wrap{display:flex;align-items:center;justify-content:center;height:100vh;background:radial-gradient(1200px 700px at 40% 30%,#1b1038 0%,#070512 70%)}
+  canvas{box-shadow:0 0 60px rgba(255,122,26,.25),0 0 120px rgba(60,30,160,.35);border-radius:6px}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="720"></canvas></div>
+<script>
+'use strict';
+// EMBERLINE: LAST SIGNAL — 3 guardians hold 1 signal core for 8 turns
+// against 9 hunters on a 10x8 ember-desert grid. Fully offline, no requests.
+const cv=document.getElementById('cv'),ctx=cv.getContext('2d');
+const W=1280,H=720,COLS=10,ROWS=8;
+const BX=22,BY=96,TW=83,TH=66;              // board origin + tile size
+const PX=872,PW=386;                        // right panel
+const params=new URLSearchParams(location.search);
+const SHOT=params.get('shot')||'';
+let seed=parseInt(params.get('seed')||'7',10)||7;
+function rnd(){seed=(seed*1103515245+12345)&0x7fffffff;return seed/0x7fffffff;}
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+const dist=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y);
+const key=(x,y)=>x+','+y;
+
+// ---------- terrain ----------
+const OBSTACLES=new Set(['4,1','4,6','6,3','7,6','5,0']);
+const COVER=new Set(['3,2','3,5','5,4','6,1','7,4','2,1']);
+const EMBER=new Set(['5,2','6,5','8,3','4,4']);
+function terrainAt(x,y){
+  if(OBSTACLES.has(key(x,y)))return'obstacle';
+  if(COVER.has(key(x,y)))return'cover';
+  if(EMBER.has(key(x,y)))return'ember';
+  return'open';
+}
+
+// ---------- units ----------
+const DEFS={
+  vanguard:{name:'VANGUARD',role:'Guardian · melee',hp:48,move:3,range:1,dmg:13,hit:92,side:'player',skill:'Guard',skillCd:2,icon:'shield'},
+  ranger:{name:'RANGER',role:'Sniper · long range',hp:30,move:3,range:4,dmg:11,hit:88,side:'player',skill:'Piercing Shot',skillCd:3,icon:'crosshair'},
+  engineer:{name:'ENGINEER',role:'Support · repair + mines',hp:34,move:3,range:2,dmg:7,hit:90,side:'player',skill:'Repair Core',skillCd:2,icon:'wrench'},
+  ravager:{name:'RAVAGER',role:'Hunter · melee',hp:34,move:3,range:1,dmg:10,hit:88,side:'enemy'},
+  stalker:{name:'STALKER',role:'Hunter · fast',hp:24,move:5,range:1,dmg:9,hit:90,side:'enemy'},
+  breaker:{name:'BREAKER',role:'Siege · core hunter',hp:58,move:2,range:1,dmg:15,hit:86,side:'enemy'},
+};
+let uid=0;
+function mkUnit(type,x,y){
+  const d=DEFS[type];
+  return{id:++uid,type,x,y,hp:d.hp,max:d.hp,move:d.move,range:d.range,dmg:d.dmg,hit:d.hit,
+    side:d.side,name:d.name,role:d.role,ap:2,cd:0,guard:0,flash:0,dead:false,bob:rnd()*6.28};
+}
+const WAVES={1:[['ravager',8,2],['stalker',9,5],['ravager',8,6]],
+             3:[['stalker',9,1],['ravager',9,3]],
+             5:[['breaker',9,4],['stalker',9,6]],
+             7:[['breaker',9,2],['stalker',9,7]]};
+let S=null;
+function newGame(){
+  uid=0;
+  S={turn:1,phase:'title',units:[],core:{x:1,y:3,hp:64,max:64},mines:[],log:[],
+     sel:null,hover:null,mode:'move',floaters:[],parts:[],busy:false,over:null,
+     spawned:0,kills:0,msg:'',msgT:0,cursor:{x:2,y:3}};
+  S.units.push(mkUnit('vanguard',2,3),mkUnit('ranger',1,5),mkUnit('engineer',2,5));
+  spawnWave(1);
+  log('Hold the Signal Core for 8 turns.','sys');
+  log('Wave 1: hunters inbound from the east.','warn');
+  select(S.units[0]);
+}
+function spawnWave(t){
+  (WAVES[t]||[]).forEach(([type,x,y])=>{
+    if(!unitAt(x,y)){S.units.push(mkUnit(type,x,y));S.spawned++;}
+  });
+}
+function unitAt(x,y){return S.units.find(u=>!u.dead&&u.x===x&&u.y===y);}
+function players(){return S.units.filter(u=>u.side==='player'&&!u.dead);}
+function enemies(){return S.units.filter(u=>u.side==='enemy'&&!u.dead);}
+function log(t,kind){S.log.push({t,kind:kind||''});if(S.log.length>7)S.log.shift();}
+function banner(t){S.msg=t;S.msgT=2.2;}
+
+// ---------- movement / targeting ----------
+function blocked(x,y,self){
+  if(x<0||y<0||x>=COLS||y>=ROWS)return true;
+  if(terrainAt(x,y)==='obstacle')return true;
+  if(x===S.core.x&&y===S.core.y)return true;
+  const u=unitAt(x,y);return!!u&&u!==self;
+}
+function reachable(u){
+  const seen=new Map([[key(u.x,u.y),{x:u.x,y:u.y,c:0,from:null}]]);const q=[seen.get(key(u.x,u.y))];
+  while(q.length){const cur=q.shift();if(cur.c>=u.move)continue;
+    for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){
+      const x=cur.x+dx,y=cur.y+dy,k=key(x,y);
+      if(seen.has(k)||blocked(x,y,u))continue;
+      const n={x,y,c:cur.c+1,from:cur};seen.set(k,n);q.push(n);
+    }}
+  seen.delete(key(u.x,u.y));return seen;
+}
+function pathTo(u,x,y){
+  const r=reachable(u);let n=r.get(key(x,y));if(!n)return null;const p=[];
+  while(n){p.unshift({x:n.x,y:n.y});n=n.from;}return p;
+}
+function coverBonus(target,attacker){
+  if(attacker.type==='ranger')return 0;                 // ranger shoots through cover
+  return terrainAt(target.x,target.y)==='cover'?4:0;
+}
+function preview(attacker,target,bonusDmg){
+  let dmg=attacker.dmg+(bonusDmg||0)-coverBonus(target,attacker);
+  if(target.guard>0)dmg-=6;
+  dmg=Math.max(1,dmg);
+  return{dmg,hit:attacker.hit,kill:dmg>=target.hp,cover:coverBonus(target,attacker)>0};
+}
+function targetsInRange(u,range){
+  return enemies().filter(e=>dist(u,e)<=range);
+}
+
+// ---------- actions ----------
+function floater(x,y,text,color){S.floaters.push({x,y,text,color,t:0});}
+function burst(x,y,color,n){for(let i=0;i<(n||14);i++)S.parts.push({x,y,vx:(rnd()-.5)*160,vy:(rnd()-.8)*160,t:0,life:.5+rnd()*.5,color,r:2+rnd()*3});}
+function tileCenter(x,y){return{x:BX+x*TW+TW/2,y:BY+y*TH+TH/2};}
+let AC=null;
+function beep(f,d,type){try{AC=AC||new(window.AudioContext||window.webkitAudioContext)();
+  const o=AC.createOscillator(),g=AC.createGain();o.type=type||'square';o.frequency.value=f;
+  g.gain.setValueAtTime(.05,AC.currentTime);g.gain.exponentialRampToValueAtTime(.0001,AC.currentTime+(d||.12));
+  o.connect(g).connect(AC.destination);o.start();o.stop(AC.currentTime+(d||.12));}catch(e){}}
+
+function damageUnit(target,dmg,src){
+  target.hp-=dmg;target.flash=1;
+  const c=tileCenter(target.x,target.y);
+  floater(c.x,c.y-34,'-'+dmg,target.side==='player'?'#ff5d5d':'#ffd166');
+  burst(c.x,c.y-10,target.side==='player'?'#ff7a1a':'#27e6ff',12);
+  if(target.hp<=0&&!target.dead){
+    target.dead=true;burst(c.x,c.y,'#ffb347',30);
+    log(target.name+' destroyed.','kill');
+    if(target.side==='enemy')S.kills++;
+  }
+  checkEnd();
+}
+function damageCore(dmg){
+  S.core.hp-=dmg;const c=tileCenter(S.core.x,S.core.y);
+  floater(c.x,c.y-52,'CORE -'+dmg,'#ff5d5d');burst(c.x,c.y-20,'#ff7a1a',18);
+  log('Signal Core hit for '+dmg+'! ('+Math.max(0,S.core.hp)+'/'+S.core.max+')','warn');
+  checkEnd();
+}
+function checkEnd(){
+  if(S.over)return;
+  if(S.core.hp<=0){S.over='lost';S.phase='over';banner('SIGNAL LOST');}
+  else if(players().length===0){S.over='lost';S.phase='over';banner('GUARDIANS DOWN');}
+  else if(S.spawned>=9&&enemies().length===0){S.over='won';S.phase='over';banner('ALL HUNTERS DOWN');}
+}
+function select(u){S.sel=u;S.mode='move';}
+function doMove(u,x,y){
+  u.x=x;u.y=y;u.ap--;beep(330,.08,'sine');
+  log(u.name+' moves to '+String.fromCharCode(65+x)+(y+1)+'.');
+  const mi=S.mines.findIndex(m=>m.x===x&&m.y===y);
+  if(mi>=0&&u.side==='enemy'){S.mines.splice(mi,1);log('Pulse Mine detonates!','kill');damageUnit(u,14);}
+}
+function doAttack(u,target,bonusDmg,label){
+  u.ap--;const p=preview(u,target,bonusDmg);
+  beep(u.range>1?880:180,.14,u.range>1?'sawtooth':'square');
+  if(rnd()*100<p.hit){
+    log((label||u.name+' hits ')+target.name+' for '+p.dmg+(p.cover?' (cover -4)':'')+'.','hit');
+    damageUnit(target,p.dmg,u);
+  }else{
+    const c=tileCenter(target.x,target.y);floater(c.x,c.y-34,'MISS','#cbd5e1');
+    log(u.name+' misses '+target.name+'.');
+  }
+}
+function doSkill(u,x,y){
+  const d=DEFS[u.type];
+  if(u.type==='vanguard'){
+    u.ap--;u.cd=d.skillCd;u.guard=1;
+    players().forEach(p=>{if(dist(u,p)<=1)p.guard=1;});
+    const c=tileCenter(u.x,u.y);floater(c.x,c.y-44,'GUARD','#27e6ff');burst(c.x,c.y-16,'#27e6ff',16);
+    log('VANGUARD raises Guard: adjacent allies -6 damage.','sys');beep(520,.15,'sine');
+  }else if(u.type==='ranger'){
+    const t=unitAt(x,y);if(!t||t.side!=='enemy')return;
+    u.cd=d.skillCd;doAttack(u,t,6,'PIERCING SHOT: RANGER hits ');
+  }else if(u.type==='engineer'){
+    if(S.mode==='mine'){
+      u.ap--;u.cd=2;S.mines.push({x,y});
+      log('ENGINEER plants a Pulse Mine (14 dmg).','sys');beep(440,.1,'sine');
+    }else{
+      u.ap--;u.cd=d.skillCd;const heal=Math.min(14,S.core.max-S.core.hp);S.core.hp+=heal;
+      const c=tileCenter(S.core.x,S.core.y);floater(c.x,c.y-52,'+'+heal+' CORE','#7CFC9A');
+      burst(c.x,c.y-24,'#7CFC9A',16);log('ENGINEER repairs Signal Core +'+heal+'.','sys');beep(660,.15,'sine');
+    }
+  }
+  S.mode='move';
+}
+function skillReady(u){return u&&u.ap>0&&u.cd<=0;}
+
+// ---------- enemy AI ----------
+function enemyTarget(u){
+  const ps=players();
+  if(u.type==='breaker')return{core:true,x:S.core.x,y:S.core.y};
+  if(u.type==='stalker'&&ps.length>1){
+    // most isolated guardian: farthest from its nearest ally
+    let best=null,bs=-1;
+    ps.forEach(p=>{const near=Math.min(...ps.filter(q=>q!==p).map(q=>dist(p,q)));
+      if(near>bs){bs=near;best=p;}});
+    return best;
+  }
+  let best=null,bd=1e9;
+  ps.concat([{x:S.core.x,y:S.core.y,core:true}]).forEach(t=>{
+    const d=dist(u,t);if(d<bd){bd=d;best=t;}});
+  return best;
+}
+function stepToward(u,target){
+  // BFS over whole board ignoring move cap, then walk up to u.move steps
+  const seen=new Map([[key(u.x,u.y),{x:u.x,y:u.y,from:null}]]);const q=[seen.get(key(u.x,u.y))];
+  let goal=null;
+  while(q.length){const cur=q.shift();
+    if(Math.abs(cur.x-target.x)+Math.abs(cur.y-target.y)<=1&&!(cur.x===u.x&&cur.y===u.y)){goal=cur;break;}
+    for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){
+      const x=cur.x+dx,y=cur.y+dy,k=key(x,y);
+      if(seen.has(k)||blocked(x,y,u))continue;
+      const n={x,y,from:cur};seen.set(k,n);q.push(n);
+    }}
+  if(!goal)return;
+  const path=[];let n=goal;while(n&&!(n.x===u.x&&n.y===u.y)){path.unshift(n);n=n.from;}
+  const steps=path.slice(0,u.move);
+  for(const s of steps){
+    u.x=s.x;u.y=s.y;
+    const mi=S.mines.findIndex(m=>m.x===s.x&&m.y===s.y);
+    if(mi>=0){S.mines.splice(mi,1);log('Pulse Mine detonates on '+u.name+'!','kill');damageUnit(u,14);if(u.dead)return;}
+  }
+}
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+async function enemyPhase(){
+  S.phase='enemy';S.busy=true;banner('HUNTERS MOVE');
+  await sleep(SHOT?0:450);
+  for(const u of enemies()){
+    if(S.over)break;
+    const t=enemyTarget(u);if(!t)continue;
+    if(dist(u,t)>1)stepToward(u,t);
+    await sleep(SHOT?0:340);
+    if(u.dead)continue;
+    const t2=enemyTarget(u);
+    if(t2&&dist(u,t2)<=1){
+      if(t2.core){beep(140,.2,'square');damageCore(u.dmg);}
+      else{
+        let dmg=u.dmg-coverBonus(t2,u);if(t2.guard>0)dmg-=6;dmg=Math.max(1,dmg);
+        if(rnd()*100<u.hit){log(u.name+' hits '+t2.name+' for '+dmg+'.','warn');damageUnit(t2,dmg,u);}
+        else{const c=tileCenter(t2.x,t2.y);floater(c.x,c.y-34,'MISS','#cbd5e1');log(u.name+' misses '+t2.name+'.');}
+      }
+      await sleep(SHOT?0:340);
+    }
+  }
+  // ember tiles burn whoever ends the round on them
+  S.units.filter(u=>!u.dead&&terrainAt(u.x,u.y)==='ember').forEach(u=>{
+    log(u.name+' burns on ember tile (-4).','warn');damageUnit(u,4);});
+  if(S.over){S.busy=false;return;}
+  if(S.turn>=8){S.over='won';S.phase='over';banner('SIGNAL HELD — 8 TURNS');S.busy=false;return;}
+  S.turn++;
+  if(WAVES[S.turn]){spawnWave(S.turn);log('Wave incoming — turn '+S.turn+'!','warn');banner('WAVE INBOUND');}
+  players().forEach(p=>{p.ap=2;p.guard=0;if(p.cd>0)p.cd--;});
+  S.phase='player';S.busy=false;
+  const first=players()[0];if(first)select(first);
+  log('Turn '+S.turn+' of 8 — your move.','sys');
+}
+function endTurn(){
+  if(S.phase!=='player'||S.busy||S.over)return;
+  enemyPhase();
+}
+
+// ---------- input ----------
+function tileFromMouse(mx,my){
+  const x=Math.floor((mx-BX)/TW),y=Math.floor((my-BY)/TH);
+  return(x>=0&&x<COLS&&y>=0&&y<ROWS)?{x,y}:null;
+}
+let buttons=[];
+function addBtn(x,y,w,h,label,fn,opts){buttons.push({x,y,w,h,label,fn,opts:opts||{}});}
+cv.addEventListener('mousemove',e=>{
+  const r=cv.getBoundingClientRect();
+  const mx=(e.clientX-r.left)*W/r.width,my=(e.clientY-r.top)*H/r.height;
+  S.hover=tileFromMouse(mx,my);S.mx=mx;S.my=my;
+});
+cv.addEventListener('click',e=>{
+  const r=cv.getBoundingClientRect();
+  const mx=(e.clientX-r.left)*W/r.width,my=(e.clientY-r.top)*H/r.height;
+  for(const b of buttons){if(mx>=b.x&&mx<=b.x+b.w&&my>=b.y&&my<=b.y+b.h&&!b.opts.disabled){b.fn();return;}}
+  if(S.phase!=='player'||S.busy||S.over)return;
+  const t=tileFromMouse(mx,my);if(!t)return;
+  clickTile(t.x,t.y);
+});
+function clickTile(x,y){
+  const u=S.sel;const clicked=unitAt(x,y);
+  if(clicked&&clicked.side==='player'){select(clicked);beep(600,.05,'sine');return;}
+  if(!u||u.ap<=0)return;
+  if(S.mode==='skill'){
+    if(u.type==='ranger'&&clicked&&clicked.side==='enemy'&&dist(u,clicked)<=5&&skillReady(u)){doSkill(u,x,y);return;}
+    if(u.type==='engineer'&&dist(u,S.core)<=3&&skillReady(u)){doSkill(u,x,y);return;}
+    S.mode='move';return;
+  }
+  if(S.mode==='mine'){
+    if(dist(u,{x,y})===1&&!blocked(x,y,u)&&skillReady(u)){doSkill(u,x,y);return;}
+    S.mode='move';return;
+  }
+  if(clicked&&clicked.side==='enemy'&&dist(u,clicked)<=u.range){doAttack(u,clicked);return;}
+  if(reachable(u).has(key(x,y))){doMove(u,x,y);return;}
+}
+document.addEventListener('keydown',e=>{
+  if(S.phase==='title'&&(e.key==='Enter'||e.key===' ')){startGame();return;}
+  if(S.over&&(e.key==='r'||e.key==='R'||e.key==='Enter')){newGame();startGame();return;}
+  if(S.phase!=='player'||S.busy)return;
+  const k=e.key;
+  if(k==='Tab'){e.preventDefault();const ps=players().filter(p=>p.ap>0);
+    if(ps.length){const i=ps.indexOf(S.sel);select(ps[(i+1)%ps.length]);}}
+  else if(k==='e'||k==='E')endTurn();
+  else if(k==='Escape')S.mode='move';
+  else if(k==='1'&&S.sel&&skillReady(S.sel))activateSkill();
+  else if(k==='2'&&S.sel&&S.sel.type==='engineer'&&skillReady(S.sel))S.mode='mine';
+  else if(k.startsWith('Arrow')){e.preventDefault();
+    if(k==='ArrowLeft')S.cursor.x=clamp(S.cursor.x-1,0,COLS-1);
+    if(k==='ArrowRight')S.cursor.x=clamp(S.cursor.x+1,0,COLS-1);
+    if(k==='ArrowUp')S.cursor.y=clamp(S.cursor.y-1,0,ROWS-1);
+    if(k==='ArrowDown')S.cursor.y=clamp(S.cursor.y+1,0,ROWS-1);}
+  else if(k==='Enter')clickTile(S.cursor.x,S.cursor.y);
+});
+function activateSkill(){
+  const u=S.sel;if(!skillReady(u))return;
+  if(u.type==='vanguard')doSkill(u,u.x,u.y);
+  else S.mode='skill';
+}
+function startGame(){S.phase='player';banner('HOLD THE SIGNAL');beep(520,.15,'sine');}
+
+// ---------- assets ----------
+const IMG={};
+['plate','vanguard','ranger','engineer','ravager','stalker','breaker','core'].forEach(n=>{
+  const im=new Image();im.src='assets/'+n+(n==='plate'?'.jpg':'.png');IMG[n]=im;
+});
+
+// ---------- drawing ----------
+function rr(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);
+  ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function text(t,x,y,size,color,align,weight){
+  ctx.font=(weight||'700')+' '+size+'px "Segoe UI",system-ui,sans-serif';
+  ctx.textAlign=align||'left';ctx.textBaseline='middle';ctx.fillStyle=color;ctx.fillText(t,x,y);
+}
+function drawSprite(name,cx,cy,h,flip,alpha){
+  const im=IMG[name];if(!im.complete||!im.naturalWidth)return;
+  const w=h*im.naturalWidth/im.naturalHeight;
+  ctx.save();ctx.globalAlpha=alpha==null?1:alpha;
+  if(flip){ctx.translate(cx,cy);ctx.scale(-1,1);ctx.drawImage(im,-w/2,-h/2,w,h);}
+  else ctx.drawImage(im,cx-w/2,cy-h/2,w,h);
+  ctx.restore();
+}
+function shadow(cx,cy,w,strong){
+  ctx.save();const g=ctx.createRadialGradient(cx,cy,2,cx,cy,w/2);
+  g.addColorStop(0,'rgba(0,0,0,'+(strong?.62:.45)+')');g.addColorStop(1,'rgba(0,0,0,0)');
+  ctx.fillStyle=g;ctx.beginPath();ctx.ellipse(cx,cy,w/2,w/5.2,0,0,6.29);ctx.fill();ctx.restore();
+}
+function hpBar(x,y,w,hp,max,color){
+  ctx.fillStyle='rgba(5,5,20,.78)';rr(x-w/2,y,w,7,3);ctx.fill();
+  ctx.fillStyle=color;const f=clamp(hp/max,0,1);
+  if(f>0){rr(x-w/2+1,y+1,(w-2)*f,5,2);ctx.fill();}
+  ctx.strokeStyle='rgba(255,255,255,.35)';ctx.lineWidth=1;rr(x-w/2,y,w,7,3);ctx.stroke();
+}
+function drawBoard(now){
+  // plate
+  ctx.save();rr(BX-6,BY-6,COLS*TW+12,ROWS*TH+12,10);ctx.clip();
+  if(IMG.plate.complete&&IMG.plate.naturalWidth)
+    ctx.drawImage(IMG.plate,BX-6,BY-6,COLS*TW+12,ROWS*TH+12);
+  else{ctx.fillStyle='#241447';ctx.fillRect(BX,BY,COLS*TW,ROWS*TH);}
+  ctx.fillStyle='rgba(10,6,32,.28)';ctx.fillRect(BX,BY,COLS*TW,ROWS*TH);
+  // terrain markers
+  for(let y=0;y<ROWS;y++)for(let x=0;x<COLS;x++){
+    const t=terrainAt(x,y),px=BX+x*TW,py=BY+y*TH;
+    if(t==='obstacle'){
+      ctx.fillStyle='rgba(16,10,40,.55)';ctx.fillRect(px+3,py+3,TW-6,TH-6);
+      ctx.strokeStyle='rgba(160,140,255,.5)';ctx.lineWidth=2;
+      ctx.strokeRect(px+8,py+8,TW-16,TH-16);
+      text('✕',px+TW/2,py+TH/2,20,'rgba(200,180,255,.75)','center');
+    }else if(t==='cover'){
+      ctx.fillStyle='rgba(39,230,255,.10)';ctx.fillRect(px+3,py+3,TW-6,TH-6);
+      ctx.strokeStyle='rgba(39,230,255,.65)';ctx.lineWidth=2;ctx.setLineDash([6,4]);
+      ctx.strokeRect(px+5,py+5,TW-10,TH-10);ctx.setLineDash([]);
+      text('COVER',px+TW/2,py+TH-9,9,'rgba(150,240,255,.9)','center');
+    }else if(t==='ember'){
+      const pu=.5+.3*Math.sin(now/300+x+y);
+      ctx.fillStyle='rgba(255,90,10,'+(.16*pu+.08)+')';ctx.fillRect(px+3,py+3,TW-6,TH-6);
+      ctx.strokeStyle='rgba(255,140,40,.8)';ctx.lineWidth=2;ctx.strokeRect(px+5,py+5,TW-10,TH-10);
+      text('EMBER -4',px+TW/2,py+TH-9,9,'rgba(255,190,120,.95)','center');
+    }
+  }
+  // move / attack overlays for selected
+  const u=S.sel;
+  if(S.phase==='player'&&u&&!u.dead&&u.ap>0&&!S.over){
+    if(S.mode==='move'){
+      reachable(u).forEach(n=>{
+        ctx.fillStyle='rgba(60,140,255,.30)';ctx.fillRect(BX+n.x*TW+2,BY+n.y*TH+2,TW-4,TH-4);
+        ctx.strokeStyle='rgba(120,200,255,.75)';ctx.lineWidth=1.5;
+        ctx.strokeRect(BX+n.x*TW+2,BY+n.y*TH+2,TW-4,TH-4);
+      });
+      targetsInRange(u,u.range).forEach(e=>{
+        ctx.fillStyle='rgba(255,50,60,.32)';ctx.fillRect(BX+e.x*TW+2,BY+e.y*TH+2,TW-4,TH-4);
+        ctx.strokeStyle='#ff4655';ctx.lineWidth=2.5;ctx.strokeRect(BX+e.x*TW+2,BY+e.y*TH+2,TW-4,TH-4);
+      });
+      if(S.hover&&reachable(u).has(key(S.hover.x,S.hover.y))){
+        const p=pathTo(u,S.hover.x,S.hover.y);
+        ctx.strokeStyle='#aee9ff';ctx.lineWidth=3;ctx.setLineDash([7,5]);ctx.beginPath();
+        p.forEach((s,i)=>{const c=tileCenter(s.x,s.y);i?ctx.lineTo(c.x,c.y):ctx.moveTo(c.x,c.y);});
+        ctx.stroke();ctx.setLineDash([]);
+      }
+    }else if(S.mode==='skill'&&u.type==='ranger'){
+      targetsInRange(u,5).forEach(e=>{
+        ctx.fillStyle='rgba(255,50,60,.32)';ctx.fillRect(BX+e.x*TW+2,BY+e.y*TH+2,TW-4,TH-4);
+        ctx.strokeStyle='#ff4655';ctx.lineWidth=2.5;ctx.strokeRect(BX+e.x*TW+2,BY+e.y*TH+2,TW-4,TH-4);
+      });
+    }else if(S.mode==='mine'){
+      [[1,0],[-1,0],[0,1],[0,-1]].forEach(([dx,dy])=>{
+        const x=u.x+dx,y=u.y+dy;if(blocked(x,y,u))return;
+        ctx.fillStyle='rgba(255,170,40,.35)';ctx.fillRect(BX+x*TW+2,BY+y*TH+2,TW-4,TH-4);
+        ctx.strokeStyle='#ffb347';ctx.lineWidth=2;ctx.strokeRect(BX+x*TW+2,BY+y*TH+2,TW-4,TH-4);
+      });
+    }
+  }
+  // grid
+  ctx.strokeStyle='rgba(150,190,255,.20)';ctx.lineWidth=1;ctx.beginPath();
+  for(let x=0;x<=COLS;x++){ctx.moveTo(BX+x*TW,BY);ctx.lineTo(BX+x*TW,BY+ROWS*TH);}
+  for(let y=0;y<=ROWS;y++){ctx.moveTo(BX,BY+y*TH);ctx.lineTo(BX+COLS*TW,BY+y*TH);}
+  ctx.stroke();
+  // mines
+  S.mines.forEach(m=>{const c=tileCenter(m.x,m.y);
+    ctx.fillStyle='#ffb347';ctx.beginPath();ctx.arc(c.x,c.y+12,7,0,6.29);ctx.fill();
+    ctx.strokeStyle='#ff7a1a';ctx.lineWidth=2;ctx.beginPath();ctx.arc(c.x,c.y+12,12+3*Math.sin(now/200),0,6.29);ctx.stroke();
+    text('MINE',c.x,c.y+28,9,'#ffd9a0','center');});
+  // core
+  const cc=tileCenter(S.core.x,S.core.y);
+  const glow=ctx.createRadialGradient(cc.x,cc.y,4,cc.x,cc.y,86);
+  glow.addColorStop(0,'rgba(255,150,40,'+(.5+.18*Math.sin(now/420))+')');
+  glow.addColorStop(1,'rgba(255,120,20,0)');
+  ctx.fillStyle=glow;ctx.fillRect(cc.x-90,cc.y-90,180,180);
+  shadow(cc.x,cc.y+30,64,true);
+  drawSprite('core',cc.x,cc.y-14,104,false);
+  ctx.fillStyle='rgba(8,4,24,.82)';rr(cc.x-52,cc.y-78,104,20,5);ctx.fill();
+  text('SIGNAL CORE '+Math.max(0,S.core.hp)+'/'+S.core.max,cc.x,cc.y-68,11,'#ffb347','center');
+  hpBar(cc.x,cc.y+34,64,S.core.hp,S.core.max,'#ff8c1a');
+  // units sorted by row for depth
+  const sorted=S.units.filter(u=>!u.dead).slice().sort((a,b)=>a.y-b.y);
+  sorted.forEach(u=>{
+    const c=tileCenter(u.x,u.y);
+    const bobY=Math.sin(now/520+u.bob)*2.4;
+    const big=u.type==='breaker'||u.type==='vanguard';
+    shadow(c.x,c.y+24,big?66:52,u.side==='enemy');
+    if(S.sel===u&&S.phase==='player'){
+      ctx.strokeStyle='#27e6ff';ctx.lineWidth=3;
+      ctx.beginPath();ctx.ellipse(c.x,c.y+24,34,11,0,0,6.29);ctx.stroke();
+    }
+    if(u.guard>0){ctx.strokeStyle='rgba(39,230,255,.8)';ctx.lineWidth=2.5;
+      ctx.beginPath();ctx.arc(c.x,c.y-8,34,0,6.29);ctx.stroke();}
+    drawSprite(u.type,c.x,c.y-8+bobY,big?88:76,u.side==='enemy');
+    if(u.flash>0){ctx.fillStyle='rgba(255,255,255,'+(u.flash*.55)+')';
+      ctx.beginPath();ctx.ellipse(c.x,c.y-8,30,36,0,0,6.29);ctx.fill();u.flash-=.06;}
+    // name + hp
+    const col=u.side==='player'?'#8ff4ff':'#ffb59a';
+    ctx.fillStyle='rgba(6,4,22,.78)';rr(c.x-36,c.y-58,72,15,4);ctx.fill();
+    text(u.name,c.x,c.y-50,10,col,'center');
+    hpBar(c.x,c.y+28,58,u.hp,u.max,u.side==='player'?'#27e6ff':'#ff5d3a');
+    text(u.hp+'',c.x,c.y+40,10,'#fff','center');
+    if(u.side==='player'){
+      for(let i=0;i<2;i++){ctx.fillStyle=i<u.ap?'#ffe066':'rgba(255,255,255,.22)';
+        ctx.beginPath();ctx.arc(c.x-10+i*20,c.y+52,5,0,6.29);ctx.fill();}
+    }
+  });
+  // hover preview card
+  drawPreview(now);
+  // particles + floaters
+  S.parts=S.parts.filter(p=>p.t<p.life);
+  S.parts.forEach(p=>{p.t+=1/60;p.x+=p.vx/60;p.y+=p.vy/60;p.vy+=240/60;
+    ctx.globalAlpha=1-p.t/p.life;ctx.fillStyle=p.color;
+    ctx.beginPath();ctx.arc(p.x,p.y,p.r,0,6.29);ctx.fill();ctx.globalAlpha=1;});
+  S.floaters=S.floaters.filter(f=>f.t<1.2);
+  S.floaters.forEach(f=>{f.t+=1/60;
+    ctx.font='800 21px "Segoe UI",system-ui,sans-serif';ctx.textAlign='center';
+    ctx.lineWidth=4;ctx.strokeStyle='rgba(0,0,0,.75)';
+    ctx.strokeText(f.text,f.x,f.y-f.t*34);ctx.fillStyle=f.color;
+    ctx.fillText(f.text,f.x,f.y-f.t*34);});
+  ctx.restore();
+  ctx.strokeStyle='rgba(255,150,60,.55)';ctx.lineWidth=2;
+  rr(BX-6,BY-6,COLS*TW+12,ROWS*TH+12,10);ctx.stroke();
+}
+function drawPreview(now){
+  const u=S.sel;if(S.phase!=='player'||!u||u.ap<=0||S.over)return;
+  let target=null,bonus=0,label='';
+  if(S.hover){const h=unitAt(S.hover.x,S.hover.y);
+    if(h&&h.side==='enemy'){
+      if(S.mode==='skill'&&u.type==='ranger'&&dist(u,h)<=5){target=h;bonus=6;label='PIERCING SHOT';}
+      else if(S.mode==='move'&&dist(u,h)<=u.range){target=h;label='ATTACK';}
+    }}
+  if(!target&&SHOT==='hero')return;
+  if(!target)return;
+  const p=preview(u,target,bonus);
+  const c=tileCenter(target.x,target.y);
+  const bx=clamp(c.x-96,BX+4,BX+COLS*TW-196),by=clamp(c.y-128,BY+4,BY+ROWS*TH-96);
+  ctx.fillStyle='rgba(10,6,30,.92)';rr(bx,by,192,86,9);ctx.fill();
+  ctx.strokeStyle=p.kill?'#ffd166':'#ff7a1a';ctx.lineWidth=2;rr(bx,by,192,86,9);ctx.stroke();
+  text(label+' → '+target.name,bx+96,by+16,12,'#ffd9a0','center');
+  text('Damage '+p.dmg+'   Hit '+p.hit+'%',bx+96,by+40,17,'#fff','center','800');
+  text(p.kill?'KILLS TARGET':(p.cover?'Cover −4 applied':'Target HP '+target.hp+' → '+(target.hp-p.dmg)),
+       bx+96,by+64,13,p.kill?'#ffd166':'#b9c6ff','center','800');
+}
+function drawTopBar(now){
+  ctx.fillStyle='rgba(10,6,30,.88)';rr(16,12,1248,72,10);ctx.fill();
+  ctx.strokeStyle='rgba(255,150,60,.5)';ctx.lineWidth=1.5;rr(16,12,1248,72,10);ctx.stroke();
+  text('EMBERLINE',34,36,27,'#ffb347','left','900');
+  text('LAST SIGNAL',34,62,14,'#8ff4ff','left','800');
+  text('TURN '+S.turn+' / 8',300,36,21,'#fff','left','900');
+  text(S.phase==='enemy'?'HUNTERS MOVING':S.over?'BATTLE OVER':'YOUR MOVE',300,62,13,
+       S.phase==='enemy'?'#ff8c6a':'#7CFC9A','left','800');
+  // turn order chips
+  text('TURN ORDER',470,26,11,'#9fb4ff','left','800');
+  const order=S.units.filter(u=>!u.dead).slice()
+    .sort((a,b)=>(a.side===b.side?b.move-a.move:a.side==='player'?-1:1));
+  order.slice(0,12).forEach((u,i)=>{
+    const x=470+i*64,y=52;
+    const active=(S.phase==='player'&&u.side==='player'&&S.sel===u)||(S.phase==='enemy'&&u.side==='enemy');
+    ctx.fillStyle=active?'rgba(255,150,60,.30)':'rgba(255,255,255,.06)';
+    rr(x-29,y-24,58,48,8);ctx.fill();
+    ctx.strokeStyle=u.side==='player'?'rgba(39,230,255,.8)':'rgba(255,93,58,.8)';
+    ctx.lineWidth=active?2.5:1.2;rr(x-29,y-24,58,48,8);ctx.stroke();
+    drawSprite(u.type,x,y-4,38,u.side==='enemy');
+    text(u.hp+' HP',x,y+17,9,'#fff','center');
+  });
+}
+function drawPanel(now){
+  buttons=buttons.filter(b=>b.opts.keep);
+  ctx.fillStyle='rgba(10,6,30,.88)';rr(PX,BY-6,PW,ROWS*TH+12,10);ctx.fill();
+  ctx.strokeStyle='rgba(120,140,255,.45)';ctx.lineWidth=1.5;rr(PX,BY-6,PW,ROWS*TH+12,10);ctx.stroke();
+  let y=BY+18;
+  text('OBJECTIVE',PX+18,y,12,'#9fb4ff','left','800');y+=24;
+  text('HOLD THE SIGNAL CORE',PX+18,y,19,'#ffb347','left','900');y+=24;
+  text('Survive 8 turns · core '+Math.max(0,S.core.hp)+'/'+S.core.max+' HP · hunters down '+S.kills+'/9',
+       PX+18,y,13,'#dbe4ff','left','600');y+=16;
+  hpBar(PX+PW/2,y+6,PW-36,S.core.hp,S.core.max,'#ff8c1a');y+=30;
+  ctx.strokeStyle='rgba(255,255,255,.14)';ctx.beginPath();ctx.moveTo(PX+16,y);ctx.lineTo(PX+PW-16,y);ctx.stroke();y+=18;
+  const u=S.sel;
+  if(u&&!u.dead){
+    drawSprite(u.type,PX+52,y+34,84,false);
+    text(u.name,PX+104,y+8,21,'#8ff4ff','left','900');
+    text(u.role,PX+104,y+30,13,'#b9c6ff','left','600');
+    text('HP '+u.hp+'/'+u.max+'   DMG '+u.dmg+'   RNG '+u.range+'   MOVE '+u.move,
+         PX+104,y+52,14,'#fff','left','800');
+    text('Action points: '+'●'.repeat(u.ap)+'○'.repeat(2-u.ap)+(u.guard?'   GUARDED':''),
+         PX+104,y+74,13,'#ffe066','left','700');
+    y+=104;
+    const d=DEFS[u.type];
+    const skillLabel=u.type==='vanguard'?'🛡 GUARD — allies −6 dmg':
+      u.type==='ranger'?'◎ PIERCING SHOT — 17 dmg, rng 5':'✚ REPAIR CORE — +14 HP';
+    drawBtn(PX+16,y,PW-32,42,skillLabel+(u.cd>0?'  (CD '+u.cd+')':'  [1]'),
+      ()=>activateSkill(),{disabled:!skillReady(u)||S.phase!=='player',
+      active:S.mode==='skill',color:'#27e6ff'});
+    y+=52;
+    if(u.type==='engineer'){
+      drawBtn(PX+16,y,PW-32,42,'✸ PULSE MINE — plant 14 dmg  [2]',
+        ()=>{if(skillReady(u))S.mode='mine';},
+        {disabled:!skillReady(u)||S.phase!=='player',active:S.mode==='mine',color:'#ffb347'});
+      y+=52;
+    }
+    text(S.mode==='skill'?(u.type==='ranger'?'Click a hunter in range 5.':'Click the Signal Core area.'):
+         S.mode==='mine'?'Click an adjacent tile to plant the mine.':
+         'Blue = move · Red = attack · click hunter to fire.',
+         PX+18,y+4,12.5,'#9fb4ff','left','600');
+    y+=26;
+  }
+  ctx.strokeStyle='rgba(255,255,255,.14)';ctx.beginPath();ctx.moveTo(PX+16,y);ctx.lineTo(PX+PW-16,y);ctx.stroke();y+=18;
+  text('COMBAT LOG',PX+18,y,12,'#9fb4ff','left','800');y+=20;
+  S.log.slice(-6).forEach(l=>{
+    const col=l.kind==='warn'?'#ff9d7a':l.kind==='kill'?'#ffd166':l.kind==='sys'?'#8ff4ff':'#dbe4ff';
+    text(l.t,PX+18,y,12.5,col,'left','600');y+=19;
+  });
+  drawBtn(PX+16,BY+ROWS*TH-58,PW-32,52,'END TURN  [E]',()=>endTurn(),
+    {disabled:S.phase!=='player'||S.busy||!!S.over,color:'#ff8c1a',big:true});
+}
+function drawBtn(x,y,w,h,label,fn,opts){
+  opts=opts||{};
+  ctx.fillStyle=opts.disabled?'rgba(255,255,255,.05)':opts.active?'rgba(255,150,60,.35)':'rgba(255,255,255,.10)';
+  rr(x,y,w,h,9);ctx.fill();
+  ctx.strokeStyle=opts.disabled?'rgba(255,255,255,.18)':(opts.color||'#fff');
+  ctx.lineWidth=opts.big?2.5:1.8;rr(x,y,w,h,9);ctx.stroke();
+  text(label,x+w/2,y+h/2,opts.big?20:15,opts.disabled?'#7c86a8':'#fff','center','900');
+  addBtn(x,y,w,h,label,fn,opts);
+}
+function drawBottom(){
+  ctx.fillStyle='rgba(10,6,30,.88)';rr(16,640,1248,66,10);ctx.fill();
+  ctx.strokeStyle='rgba(120,140,255,.4)';ctx.lineWidth=1.2;rr(16,640,1248,66,10);ctx.stroke();
+  const items=[['#3c8cff','Move range'],['#ff4655','Attack range'],['#27e6ff','Cover −4 (Ranger ignores)'],
+               ['#ff8c1a','Ember tile −4'],['#ffb347','Signal Core — defend it']];
+  let x=36;
+  items.forEach(([c,t])=>{ctx.fillStyle=c;rr(x,656,18,18,4);ctx.fill();
+    text(t,x+26,665,14,'#dbe4ff','left','700');x+=26+ctx.measureText(t).width+34;});
+  text('Click unit · Tab next · Arrows+Enter · 1 skill · E end turn',36,692,13,'#9fb4ff','left','600');
+  text('EMBERLINE: LAST SIGNAL',1244,692,13,'#ffb347','right','900');
+}
+function drawTitle(now){
+  ctx.fillStyle='rgba(5,3,18,.72)';ctx.fillRect(0,0,W,H);
+  const cx=W/2;
+  text('EMBERLINE',cx,150,84,'#ffb347','center','900');
+  text('L A S T   S I G N A L',cx,212,30,'#8ff4ff','center','900');
+  drawSprite('core',cx,330,170,false);
+  drawSprite('vanguard',cx-240,356,150,false);
+  drawSprite('ranger',cx+240,356,140,true);
+  text('3 guardians. 1 signal core. 8 turns. 9 hunters.',cx,452,24,'#fff','center','800');
+  text('Hold the core until the signal fires — or destroy every hunter.',cx,486,17,'#b9c6ff','center','600');
+  text('Blue tiles = move · Red tiles = attack · Cover −4 · Ember −4',cx,520,15,'#9fb4ff','center','600');
+  drawBtn(cx-150,556,300,60,'▶  START DEFENCE',()=>startGame(),{color:'#ff8c1a',big:true,keep:false});
+}
+function drawOver(now){
+  ctx.fillStyle='rgba(5,3,18,.68)';ctx.fillRect(0,0,W,H);
+  const cx=W/2,won=S.over==='won';
+  text(won?'SIGNAL HELD':'SIGNAL LOST',cx,210,76,won?'#7CFC9A':'#ff5d5d','center','900');
+  drawSprite('core',cx,360,190,false);
+  text(won?'The core survived '+S.turn+' turns. The signal fires at dawn.':
+           'The ember desert goes dark. The hunters win this night.',
+       cx,492,20,'#fff','center','700');
+  text('Hunters destroyed '+S.kills+'/9 · Core HP '+Math.max(0,S.core.hp)+'/'+S.core.max+
+       ' · Guardians standing '+players().length+'/3',cx,528,17,'#ffd9a0','center','800');
+  drawBtn(cx-150,566,300,58,'↻  PLAY AGAIN  [R]',()=>{newGame();startGame();},{color:'#ff8c1a',big:true});
+}
+function frame(now){
+  buttons=[];
+  const g=ctx.createLinearGradient(0,0,0,H);
+  g.addColorStop(0,'#160b36');g.addColorStop(1,'#070512');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  drawTopBar(now);
+  drawBoard(now);
+  drawPanel(now);
+  drawBottom();
+  if(S.msgT>0){S.msgT-=1/60;
+    ctx.globalAlpha=clamp(S.msgT,0,1);
+    ctx.font='900 44px "Segoe UI",system-ui,sans-serif';ctx.textAlign='center';
+    ctx.lineWidth=7;ctx.strokeStyle='rgba(0,0,0,.8)';
+    ctx.strokeText(S.msg,BX+COLS*TW/2,BY+44);ctx.fillStyle='#ffd166';
+    ctx.fillText(S.msg,BX+COLS*TW/2,BY+44);ctx.globalAlpha=1;}
+  if(S.phase==='title')drawTitle(now);
+  if(S.over)drawOver(now);
+  requestAnimationFrame(frame);
+}
+
+// ---------- staged screenshot scenes (real game state) ----------
+function stageShot(){
+  if(!SHOT)return;
+  S.phase='player';
+  const [van,ran,eng]=S.units;
+  if(SHOT==='hero'){
+    S.turn=3;spawnWave(3);
+    van.x=3;van.y=3;ran.x=2;ran.y=5;eng.x=2;eng.y=4;
+    select(ran);S.hover={x:8,y:2};
+    const e=enemies()[0];e.x=6;e.y=5; // ravager in ranger range for preview
+    S.hover={x:6,y:5};
+    log('Turn 3 — wave inbound from the east.','warn');
+  }else if(SHOT==='strike'){
+    S.turn=4;spawnWave(3);
+    van.x=4;van.y=3;van.guard=1;ran.x=3;ran.y=5;eng.x=2;eng.y=4;
+    S.core.hp=47;
+    const st=enemies().find(e=>e.type==='stalker');if(st){st.x=5;st.y=5;st.hp=11;}
+    const rv=enemies()[0];rv.x=6;rv.y=3;rv.hp=21;
+    select(ran);S.hover={x:5,y:5};
+    S.mines.push({x:4,y:5});
+    log('RANGER lines up the Stalker — cover ignored.','sys');
+  }else if(SHOT==='siege'){
+    S.turn=6;spawnWave(3);spawnWave(5);
+    van.x=3;van.y=3;van.hp=29;ran.x=2;ran.y=6;ran.hp=18;eng.x=2;eng.y=4;
+    S.core.hp=26;
+    const br=enemies().find(e=>e.type==='breaker');if(br){br.x=5;br.y=3;br.hp=44;}
+    const st=enemies().find(e=>e.type==='stalker');if(st){st.x=6;st.y=6;}
+    select(eng);S.mode='skill';
+    log('BREAKER is coming for the core. Repair or lose it.','warn');
+  }else if(SHOT==='victory'){
+    S.turn=8;S.kills=9;S.spawned=9;S.core.hp=31;
+    S.units=S.units.filter(u=>u.side==='player');
+    van.hp=22;ran.hp=14;eng.hp=27;
+    S.over='won';S.phase='over';
+  }
+}
+newGame();
+stageShot();
+window.__emberline={get S(){return S;},newGame,startGame,endTurn,clickTile,select,
+  doMove,doAttack,doSkill,enemyPhase,reachable,preview,players,enemies,terrainAt};
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
