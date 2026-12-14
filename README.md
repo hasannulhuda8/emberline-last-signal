@@ -1,6 +1,8 @@
 # EMBERLINE: LAST SIGNAL
 
 [![make.fun · best-turn-based-tactics-game-20261213-1600](https://make.fun/badge/best-turn-based-tactics-game-20261213-1600.svg)](https://make.fun/bounty/best-turn-based-tactics-game-20261213-1600?utm_source=github&utm_medium=readme&utm_campaign=best-turn-based-tactics-game-20261213-1600)
+[![rank](https://make.fun/badge/best-turn-based-tactics-game-20261213-1600/hasannulhuda8/emberline-last-signal/rank.svg)](https://make.fun/bounty/best-turn-based-tactics-game-20261213-1600/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-turn-based-tactics-game-20261213-1600)
+[![reward](https://make.fun/badge/best-turn-based-tactics-game-20261213-1600/hasannulhuda8/emberline-last-signal/reward.svg)](https://make.fun/bounty/best-turn-based-tactics-game-20261213-1600?utm_source=github&utm_medium=readme&utm_campaign=best-turn-based-tactics-game-20261213-1600)
 
 A turn-based tactics defence that runs entirely in the browser, built for the
 [make.fun bounty](https://make.fun/bounty/best-turn-based-tactics-game-20261213-1600).
@@ -30,7 +32,9 @@ python3 -m http.server 8000 --directory game
 # then open http://localhost:8000
 ```
 
-Screenshot scenes are staged deterministically:
-`?shot=hero`, `?shot=strike`, `?shot=siege`, `?shot=victory` (add `&seed=N`).
+Screenshot scenes are staged deterministically from real gameplay states:
+`?shot=hero` (turn 3 decision), `?shot=strike` (KILL preview),
+`?shot=siege` (breaker pressuring a damaged core), `?shot=victory`
+(SIGNAL HELD over the final board). Add `&seed=N` to vary the run.
 
 MIT licensed; see `LICENSE`.
